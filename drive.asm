@@ -1,16 +1,6 @@
 ; =====================================================================
-;  Dr. Driving Lite  -  COAL Final Project (FAST Lahore)
-;  drive.asm  -  the complete game in ONE file
+;  Dr. Driving 
 ; ---------------------------------------------------------------------
-;  Build :  nasm drive.asm -o drive.com
-;  Run   :  drive.com   (inside DOSBox)
-;
-;  Sections of this file, in order:
-;    constants, graphics (video), text, road, cars, traffic,
-;    cockpit, HUD, keyboard (INT 9), timer (INT 8), player,
-;    gauges (time/distance/fuel), collisions, highway level,
-;    menu, parking level, parking sensor, main program, data.
-;
 ;  Phase 3: complete game. A start menu (1 = Highway, 2 = Parking),
 ;  level 1 = highway driving, level 2 = parking with a sensor.
 ;  After a level ends (or on ESC) the game goes back to the menu.
@@ -22,9 +12,6 @@
         jmp start               ; jump over the included routines
 
 ; =====================================================================
-;  consts.asm  -  All fixed numbers (constants) used by the game
-;  Dr. Driving Lite  -  COAL Final Project
-; ---------------------------------------------------------------------
 ;  "equ" only gives a name to a number. It does NOT use any memory.
 ;  Keeping every magic number here makes the code easier to read and
 ;  lets us tune the game in one place.
@@ -187,7 +174,9 @@ SC_2            equ 03h             ; scan code of key 2
 ; Positions along the parking lot are world units (262 = 1 metre).
 PARK_START_Z    equ 2000            ; where our car starts
 BAY_START       equ 6000            ; the marked bay (middle lane) ...
-BAY_END         equ 8000            ; ... from here to here
+BAY_END         equ 8300            ; ... to just before the next car
+;   (so whenever the whole car is inside the bay, the far end of the
+;    green bay can still be seen just above our bonnet)
 TREES_TOP       equ 67              ; green band behind the lot
 PARK_SCORE      equ 1000            ; score at the start of level 2
 
@@ -3266,9 +3255,13 @@ draw_cone:
         push si
         push di
         cmp ax, CAR_Z_MIN
-        jb .done
+        jae .cone_near_ok
+        jmp .done               ; too close (far jump: see draw_car)
+.cone_near_ok:
         cmp ax, CAR_Z_MAX
-        ja .done
+        jbe .cone_far_ok
+        jmp .done               ; too far away
+.cone_far_ok:
         call project_row        ; AX = t
         mov dx, ax
         add dx, HORIZON         ; DX = bottom row of the cone
@@ -3522,6 +3515,82 @@ check_park_end:
         ret
 
 ; ---------------------------------------------------------------------
+; draw_park_hint : when we have stopped at the bay, tell the player
+;   what is wrong (or that it is right), using the same tests as
+;   check_park_end:
+;     front past BAY_END        -> "TOO FAR - REVERSE"
+;     touching the next car     -> "TOO CLOSE - REVERSE"
+;     back before BAY_START     -> "DRIVE FORWARD A BIT"
+;     everything correct        -> "PARKED - HOLD STILL" (green)
+;   Nothing is shown while moving, in another lane, or away from
+;   the bay.
+; ---------------------------------------------------------------------
+draw_park_hint:
+        push ax
+        push bx
+        push cx
+        push dx
+        push si
+        ; (the .done label is far away, so each test jumps over a JMP)
+        cmp byte [hw_state], STATE_ENDED
+        jne .t1
+        jmp .done               ; level is over
+.t1:    cmp byte [player_lane], LANE_MIDDLE
+        je .t2
+        jmp .done               ; not in the lane of the bay
+.t2:    cmp word [speed_x16], 0
+        je .t3
+        jmp .done               ; still moving
+.t3:    mov bx, [park_z]
+        add bx, CAR_FRONT       ; BX = our front
+        mov cx, [park_z]
+        sub cx, CAR_BACK        ; CX = our back
+        cmp bx, BAY_START
+        jg .t4
+        jmp .done               ; not at the bay yet
+.t4:    cmp cx, BAY_END
+        jl .t5
+        jmp .done               ; already past the bay
+.t5:
+        mov byte [color], C_YELLOW
+        mov si, txt_hint_far
+        cmp bx, BAY_END
+        jg .show                ; front sticks out of the bay
+        mov si, txt_hint_close
+        cmp word [sensor_gap], TOUCH_GAP
+        jl .show                ; touching the car in front
+        mov si, txt_hint_fwd
+        cmp cx, BAY_START
+        jl .show                ; back sticks out of the bay
+        mov byte [color], C_SENSOR_GRN
+        mov si, txt_hint_ok
+.show:  ; dark box behind the text so it can always be read
+        call string_width
+        mov dx, ax              ; DX = text width
+        push word [color]
+        mov byte [color], C_PANEL
+        mov ax, SCREEN_W
+        sub ax, dx
+        shr ax, 1
+        sub ax, 3               ; AX = box x
+        mov bx, 104
+        mov cx, dx
+        add cx, 6               ; box width
+        mov dx, 12
+        call fill_rect
+        pop ax
+        mov [color], al
+        mov byte [text_scale], 1
+        mov dx, 106
+        call draw_string_centered
+.done:  pop si
+        pop dx
+        pop cx
+        pop bx
+        pop ax
+        ret
+
+; ---------------------------------------------------------------------
 ; draw_parking_frame : the whole parking picture (painter's method).
 ; ---------------------------------------------------------------------
 draw_parking_frame:
@@ -3530,6 +3599,7 @@ draw_parking_frame:
         call draw_bay           ; green bay with the letter P
         call draw_park_objects  ; parked cars and cones
         call draw_sensor        ; distance to the nearest object
+        call draw_park_hint     ; tells you what to do at the bay
         call draw_bonnet
         call draw_dashboard
         call draw_instruments   ; speed, gear, fuel, wheel (layout)
@@ -4243,7 +4313,9 @@ draw_lane_guide:
         call fill_rect
         inc si
         cmp si, 3
-        jb .arrow
+        jae .arrows_done
+        jmp .arrow              ; next lane (far jump)
+.arrows_done:
         pop si
         pop dx
         pop cx
@@ -4650,7 +4722,9 @@ draw_city:
         mov ax, si
         call vline
         cmp cx, 80
-        jb .col_done            ; gap: nothing more to draw
+        jae .not_gap
+        jmp .col_done           ; gap: nothing more to draw (far jump)
+.not_gap:
         ; ---- brown shop front: height 0 .. SHOP_H
         mov byte [color], C_BLD_BASE
         mov ax, SHOP_H
@@ -5048,6 +5122,10 @@ txt_nofuel_2    db 'The fuel tank is empty.', 0
 txt_again       db 'ENTER = menu (or wait 8 s)', 0
 txt_park_1      db 'PARKED!', 0
 txt_park_2      db 'Inside the bay. Well done!', 0
+txt_hint_far    db 'TOO FAR - REVERSE', 0
+txt_hint_close  db 'TOO CLOSE - REVERSE', 0
+txt_hint_fwd    db 'DRIVE FORWARD A BIT', 0
+txt_hint_ok     db 'PARKED - HOLD STILL', 0
 txt_title       db 'DR. DRIVING LITE', 0
 txt_menu_1      db '1   HIGHWAY    (Level 1)', 0
 txt_menu_2      db '2   PARKING    (Level 2)', 0
